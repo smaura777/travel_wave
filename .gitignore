@@ -63,6 +63,9 @@ jspm_packages/
 .wrangler/
 
 # python-specific
+__pycache__/
 python_modules/
 .venv/
 .venv-workers/
+.env 
+.dev.vars 

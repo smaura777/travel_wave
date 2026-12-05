@@ -18,6 +18,11 @@ version = "4.16.0"
 wheels = [{ url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", upload-time = 2026-11-01T11:20:05Z, size = 134521, hashes = { sha256 = "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026" } }]
 
 [[packages]]
+name = "asyncpg"
+version = "0.31.0"
+wheels = [{ url = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/asyncpg-0.31.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl", hashes = { sha256 = "32b4a4ea601ac68af6e8b78de2252e4bcf6c17101607556f63d034c642e8455b" } }]
+
+[[packages]]
 name = "certifi"
 version = "2026.11.20"
 wheels = [{ url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", upload-time = 2026-11-20T23:37:48Z, size = 127913, hashes = { sha256 = "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f" } }]

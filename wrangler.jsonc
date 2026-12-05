@@ -7,12 +7,20 @@
 	"name": "travel-wave",
 	"main": "src/entry.py",
 	"compatibility_date": "2026-11-19",
+	"vars": {
+	},
 	"compatibility_flags": [
 		"python_workers"
 	],
 	"observability": {
 		"enabled": true
-	}
+	},
+	"hyperdrive": [
+		{
+			"binding": "HYPERDRIVE",
+			"id": "10280bb639d34ed1be589d72d7853f97"
+		}
+	]
 	/**
 	 * Smart Placement
 	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
