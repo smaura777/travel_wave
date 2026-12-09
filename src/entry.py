@@ -141,12 +141,20 @@ SCHEMA_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS error_log_occurred_idx ON error_log (occurred_at DESC)",
 
-    # --- Latest observation per route + search config -----------------------
+    # --- Latest observation per route + search config, discounted only -----
+    # SerpAPI leaves discount_percentage out when the price isn't below the
+    # usual one, so a NULL discount_pct means "not actually a deal". The filter
+    # runs after picking the latest observation: a route whose newest price
+    # lost its discount drops out, rather than showing an older, stale price.
     """
     CREATE OR REPLACE VIEW current_deals AS
-    SELECT DISTINCT ON (config_id, departure_code, destination_id, outbound_date, return_date) *
-    FROM deal_observations
-    ORDER BY config_id, departure_code, destination_id, outbound_date, return_date, observed_at DESC
+    SELECT *
+    FROM (
+        SELECT DISTINCT ON (config_id, departure_code, destination_id, outbound_date, return_date) *
+        FROM deal_observations
+        ORDER BY config_id, departure_code, destination_id, outbound_date, return_date, observed_at DESC
+    ) latest
+    WHERE discount_pct IS NOT NULL
     """,
 ]
 
