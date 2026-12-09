@@ -20,7 +20,15 @@
 			"binding": "HYPERDRIVE",
 			"id": "10280bb639d34ed1be589d72d7853f97"
 		}
-	]
+	],
+	/**
+	 * Every 6 hours (00:00, 06:00, 12:00, 18:00 UTC). Runs the due rows of
+	 * scheduled_searches; per-search timing lives in that table, so this
+	 * never needs to change. Deploying replaces crons set in the dashboard.
+	 */
+	"triggers": {
+		"crons": ["0 */6 * * *"]
+	}
 	/**
 	 * Smart Placement
 	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
