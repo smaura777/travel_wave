@@ -14,11 +14,11 @@ import re
 
 import schedules
 from db import (
-    connect_db, ensure_schema, list_errors, list_schema_objects, log_exception,
-    log_exception_new_conn,
+    connect_db, ensure_schema, list_current_route_fares, list_errors, list_schema_objects,
+    log_exception, log_exception_new_conn,
 )
 from schedules import ApiError, ApiRequest, save_result
-from serpapi_module import FlightDealsClient, FlightDealsQuery
+from serpapi_module import FlightDealsClient, FlightDealsQuery, FlightRouteQuery
 
 
 def json_response(data, status=200, headers=None):
@@ -154,6 +154,101 @@ async def handle_fetch_deals(req: ApiRequest):
 
 
 # ---------------------------------------------------------------------------
+# /fetch_route  (engine=google_flights)
+# ---------------------------------------------------------------------------
+
+ROUTE_PARAM_TYPES = {
+    **{k: v for k, v in DEAL_PARAM_TYPES.items() if k != "query"},
+    "outbound_date": str,
+    "return_date": str,
+    "sort_by": int,
+    "deep_search": lambda v: v.lower() in ("1", "true", "yes"),
+}
+
+
+def parse_route_request(url):
+    """Build the list of route queries from the query string.
+
+    departure_id and arrival_id may each be comma-separated; every
+    (departure, arrival) pair is searched. Raises ValueError for a 400.
+    """
+    qs = {k: v[-1] for k, v in parse_qs(urlparse(url).query).items()}
+    codes = {}
+    for name in ("departure_id", "arrival_id"):
+        codes[name] = list(dict.fromkeys(
+            c.strip().upper() for c in qs.pop(name, "").split(",") if c.strip()))
+        if not codes[name]:
+            raise ValueError(f"{name} is required, e.g. ?departure_id=DFW&arrival_id=AUA"
+                             "&outbound_date=2027-03-07&return_date=2027-03-09")
+
+    unknown = set(qs) - set(ROUTE_PARAM_TYPES)
+    if unknown:
+        raise ValueError(f"unknown parameters: {', '.join(sorted(unknown))}")
+    kwargs = {}
+    for name, value in qs.items():
+        try:
+            kwargs[name] = ROUTE_PARAM_TYPES[name](value)
+        except ValueError:
+            raise ValueError(f"invalid value for {name}: {value!r}") from None
+
+    pairs = [(d, a) for d in codes["departure_id"] for a in codes["arrival_id"] if d != a]
+    if not pairs:
+        raise ValueError("departure_id and arrival_id must differ")
+    if len(pairs) > 20:
+        raise ValueError(f"{len(pairs)} routes requested; at most 20 per request")
+    try:
+        return [FlightRouteQuery(departure_id=d, arrival_id=a, **kwargs) for d, a in pairs]
+    except TypeError as e:
+        raise ValueError(str(e)) from None
+
+
+async def handle_fetch_route(req: ApiRequest):
+    """Fetch itineraries for each route, then save every response.
+
+    Like /fetch_deals: all SerpAPI calls happen before the database
+    connection opens, and each route is saved in its own transaction.
+    """
+    try:
+        queries = parse_route_request(req.url)
+    except ValueError as e:
+        raise ApiError(400, str(e)) from None
+
+    client = FlightDealsClient(api_key=req.env.SERPAPI_KEY)
+    fetched = []
+    for q in queries:
+        try:
+            fetched.append((q, client.fetch(q)))
+        except schedules.DealsSearchError as e:
+            fetched.append((q, e))
+
+    results = {}
+    conn = await connect_db(req.env)
+    try:
+        await ensure_schema(conn)
+        for q, r in fetched:
+            results[f"{q.departure_id}-{q.arrival_id}"] = await save_result(
+                conn, q, r, route="/fetch_route", request_url=req.url)
+    finally:
+        await conn.close()
+
+    ok = sum(1 for r in results.values() if r["status"] == "ok")
+    status = "ok" if ok == len(results) else ("partial" if ok else "error")
+    return (200 if ok else 502), {"status": status, "results": results}
+
+
+async def handle_route_fares(req: ApiRequest):
+    """GET /routes/current?good=true: latest cheapest fare per tracked route."""
+    unknown = set(req.query) - {"good"}
+    if unknown:
+        raise ApiError(400, f"unknown parameters: {', '.join(sorted(unknown))}")
+    good = req.query.get("good", "false").lower()
+    if good not in ("true", "false"):
+        raise ApiError(400, "good must be true or false")
+    fares = await list_current_route_fares(req.conn, good_only=good == "true")
+    return {"status": "ok", "count": len(fares), "fares": fares}
+
+
+# ---------------------------------------------------------------------------
 # Other built-in routes
 # ---------------------------------------------------------------------------
 
@@ -196,20 +291,26 @@ ROUTES = [
     Route("GET", "/setup", handle_setup, "create the schema if needed and list its tables"),
     Route("GET", "/fetch_deals", handle_fetch_deals,
           "?departure_id=JFK[,EWR]&query=...: fetch deals from SerpAPI and save them", db=False),
+    Route("GET", "/fetch_route", handle_fetch_route,
+          "?departure_id=DFW&arrival_id=AUA&outbound_date=2027-03-07&return_date=2027-03-09: "
+          "fetch itineraries for a route and save them", db=False),
+    Route("GET", "/routes/current", handle_route_fares,
+          "?good=true: cheapest fare from the latest search of each tracked route"),
     Route("GET", "/errors", handle_errors, "?limit=50&level=error|warning: recent error_log rows"),
 
     Route("GET", "/schedules", schedules.list_schedules,
-          "?active=true|false&departure_code=JFK: list scheduled searches"),
+          "?active=true|false&engine=...&departure_code=JFK&arrival_code=AUA: list scheduled searches"),
     Route("POST", "/schedules", schedules.create_schedules,
-          "create schedules (JSON: departure_ids, search fields, run_every, label, ...)"),
+          "create schedules (JSON: engine, departure_ids, [arrival_ids, outbound_date, return_date], "
+          "search fields, run_every, label, ...)"),
     Route("GET", "/schedules/{id}", schedules.get_schedule, "one schedule"),
     Route("PATCH", "/schedules/{id}", schedules.update_schedule,
-          "change active, run_every, next_run_at, label, departure_code or search fields"),
+          "change active, run_every, next_run_at, label, departure_code, arrival_code or search fields"),
     Route("DELETE", "/schedules/{id}", schedules.delete_schedule,
           "delete a schedule (past results are kept)"),
     Route("POST", "/schedules/{id}/run", schedules.run_schedule_now, "run a schedule now"),
 
-    Route("GET", "/configs", schedules.list_configs, "list search configs and their usage"),
+    Route("GET", "/configs", schedules.list_configs, "?engine=...: list search configs and their usage"),
     Route("GET", "/configs/{id}", schedules.get_config, "one config and its schedules"),
     Route("DELETE", "/configs/{id}", schedules.delete_config,
           "delete a config that nothing uses"),

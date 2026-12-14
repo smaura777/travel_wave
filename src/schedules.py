@@ -1,5 +1,9 @@
 """Scheduled searches: the endpoints that manage them and the cron job that runs them.
 
+Two engines share this code:
+- google_flights_deals: one airport -> cheap destinations   (schedule: departure)
+- google_flights:       one route on fixed dates            (schedule: departure + arrival)
+
 Handlers take an ApiRequest and return a payload dict, or (status, payload).
 They raise ApiError for client errors. entry.py turns all of that into HTTP
 responses, so nothing here builds a Response.
@@ -11,24 +15,27 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
 import asyncpg
 
-from db import (
-    connect_db, ensure_schema, log_event, log_exception, save_deals_response,
-    upsert_search_config,
+import db
+from db import connect_db, ensure_schema, log_event, log_exception, upsert_search_config
+from serpapi_module import (
+    FLIGHT_DEALS_ENGINE, FLIGHT_ROUTE_ENGINE, DealsSearchError, FlightDealsClient,
+    FlightDealsQuery, FlightRouteQuery,
 )
-from serpapi_module import DealsSearchError, FlightDealsClient, FlightDealsQuery
 
 CRON_INTERVAL = timedelta(hours=6)        # matches "0 */6 * * *" in wrangler.jsonc
 MIN_RUN_EVERY = CRON_INTERVAL
 MAX_RUN_EVERY = timedelta(days=365)
-MAX_PER_RUN = 100                         # ~4 s per search: ~7 min, under the 15-min limit
+MAX_PER_RUN = 100                         # ~4-10 s per search: under the 15-min limit
 MAX_CONSECUTIVE_FAILURES = 4              # then the schedule is paused
 RUN_TIME_BUDGET_S = 12 * 60               # stop starting new searches after this
+
+ENGINES = (FLIGHT_DEALS_ENGINE, FLIGHT_ROUTE_ENGINE)
 
 
 # ---------------------------------------------------------------------------
@@ -57,13 +64,24 @@ class ApiRequest:
 
 
 # ---------------------------------------------------------------------------
-# Fetch -> save -> log, shared by /fetch_deals, /schedules/{id}/run and the cron
+# Fetch -> save -> log, shared by /fetch_deals, /fetch_route,
+# /schedules/{id}/run and the cron
 # ---------------------------------------------------------------------------
 
-async def save_result(conn, query: FlightDealsQuery, fetched, **ctx) -> dict:
+def _saver(query):
+    # Looked up at call time (not bound at import) so tests can swap them.
+    return db.save_route_response if isinstance(query, FlightRouteQuery) else db.save_deals_response
+
+
+def _place(query) -> str:
+    return (f"{query.departure_id}-{query.arrival_id}"
+            if isinstance(query, FlightRouteQuery) else query.departure_id)
+
+
+async def save_result(conn, query, fetched, **ctx) -> dict:
     """Save one fetched response (or record its fetch error). Never raises for
     SerpAPI or save failures: they are logged and returned as an error result."""
-    code = query.departure_id
+    code = _place(query)
     if isinstance(fetched, DealsSearchError):
         await log_event(conn, "error", str(fetched), stage="fetch", departure_code=code,
                         error_type="DealsSearchError",
@@ -73,26 +91,29 @@ async def save_result(conn, query: FlightDealsQuery, fetched, **ctx) -> dict:
 
     serpapi_id = (fetched.get("search_metadata") or {}).get("id")
     try:
-        saved = await save_deals_response(conn, query, fetched)
+        saved = await _saver(query)(conn, query, fetched)
     except Exception as e:
         await log_exception(conn, e, stage="save", departure_code=code,
                             serpapi_id=serpapi_id, **ctx)
         return {"status": "error", "stage": "save", "error": str(e)}
 
     if saved["skipped"]:
+        if isinstance(query, FlightRouteQuery):
+            what, received = "itineraries", saved["itineraries_received"]
+        else:
+            what, received = "deals", saved["deals_received"]
         await log_event(
-            conn, "warning",
-            f"{saved['deals_skipped']} of {saved['deals_received']} deals skipped",
+            conn, "warning", f"{len(saved['skipped'])} of {received} {what} not fully saved",
             stage="save", departure_code=code, serpapi_id=serpapi_id,
             details={"skipped": saved["skipped"][:20]}, **ctx,
         )
     return {"status": "ok", **saved}
 
 
-async def run_search(conn, client: FlightDealsClient, query: FlightDealsQuery, **ctx) -> dict:
-    """Fetch one search from SerpAPI and save it."""
+async def run_search(conn, client: FlightDealsClient, query, **ctx) -> dict:
+    """Fetch one search (either engine) from SerpAPI and save it."""
     try:
-        fetched = client.fetch_deals(query)
+        fetched = client.fetch(query)
     except DealsSearchError as e:
         fetched = e
     return await save_result(conn, query, fetched, **ctx)
@@ -103,8 +124,7 @@ async def run_search(conn, client: FlightDealsClient, query: FlightDealsQuery, *
 # ---------------------------------------------------------------------------
 
 # Search settings accepted in request bodies: name -> allowed types.
-SEARCH_FIELDS = {
-    "query": (str,),
+COMMON_FIELDS = {
     "trip_type": (int,),
     "adults": (int,),
     "children": (int,),
@@ -117,7 +137,18 @@ SEARCH_FIELDS = {
     "gl": (str,),
     "hl": (str,),
 }
-NULLABLE_SEARCH_FIELDS = {"query", "trip_type", "stops", "max_price", "travel_class", "gl", "hl"}
+ENGINE_FIELDS = {
+    FLIGHT_DEALS_ENGINE: {"query": (str,)},
+    FLIGHT_ROUTE_ENGINE: {"outbound_date": (str,), "return_date": (str,),
+                          "sort_by": (int,), "deep_search": (bool,)},
+}
+NULLABLE_FIELDS = {"query", "trip_type", "stops", "max_price", "travel_class", "gl", "hl",
+                   "return_date", "sort_by"}
+ALL_SEARCH_FIELDS = set(COMMON_FIELDS).union(*ENGINE_FIELDS.values())
+
+
+def _fields_for(engine: str) -> dict:
+    return {**COMMON_FIELDS, **ENGINE_FIELDS[engine]}
 
 
 def _reject_unknown(body: dict, allowed: set):
@@ -126,15 +157,28 @@ def _reject_unknown(body: dict, allowed: set):
         raise ApiError(400, f"unknown fields: {', '.join(sorted(unknown))}")
 
 
-def _search_fields(body: dict) -> dict:
+def _engine(value) -> str:
+    if value not in ENGINES:
+        raise ApiError(400, f"engine must be one of: {', '.join(ENGINES)}")
+    return value
+
+
+def _search_fields(body: dict, engine: str) -> dict:
+    allowed = _fields_for(engine)
+    wrong_engine = (ALL_SEARCH_FIELDS - set(allowed)) & set(body)
+    if wrong_engine:
+        raise ApiError(400, f"not used by {engine}: {', '.join(sorted(wrong_engine))}")
     out = {}
-    for name, types in SEARCH_FIELDS.items():
+    for name, types in allowed.items():
         if name not in body:
             continue
         value = body[name]
         if value is None:
-            if name not in NULLABLE_SEARCH_FIELDS:
+            if name not in NULLABLE_FIELDS:
                 raise ApiError(400, f"{name} cannot be null")
+        elif types == (bool,):
+            if not isinstance(value, bool):
+                raise ApiError(400, f"{name} must be true or false")
         elif isinstance(value, bool) or not isinstance(value, types):
             kind = "a number" if float in types else ("an integer" if int in types else "a string")
             raise ApiError(400, f"{name} must be {kind}")
@@ -148,11 +192,33 @@ def _airport(value) -> str:
     return value.strip().upper()
 
 
-def _build_query(code: str, fields: dict) -> FlightDealsQuery:
+def _airport_list(body: dict, plural: str, singular: str) -> list[str]:
+    codes = body.get(plural, body.get(singular))
+    if isinstance(codes, str):
+        codes = codes.split(",")
+    if not isinstance(codes, list) or not codes:
+        raise ApiError(400, f'{plural} is required, e.g. ["JFK", "EWR"]')
+    return list(dict.fromkeys(_airport(c) for c in codes))   # dedupe, keep order
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def _build_query(engine: str, departure: str, arrival: str | None, fields: dict):
     try:
-        return FlightDealsQuery(departure_id=code, **fields)
-    except ValueError as e:
+        if engine == FLIGHT_ROUTE_ENGINE:
+            q = FlightRouteQuery(departure_id=departure, arrival_id=arrival, **fields)
+        else:
+            q = FlightDealsQuery(departure_id=departure, **fields)
+    except (TypeError, ValueError) as e:
         raise ApiError(400, str(e)) from None
+    return q
+
+
+def _check_not_past(query):
+    if isinstance(query, FlightRouteQuery) and query.outbound_date < _today():
+        raise ApiError(400, f"outbound_date {query.outbound_date} has already passed")
 
 
 _RUN_EVERY_RE = re.compile(r"^\s*(\d+)\s*(h|hr|hrs|hour|hours|d|day|days)?\s*$", re.IGNORECASE)
@@ -211,14 +277,15 @@ def _number(value):
 # ---------------------------------------------------------------------------
 
 CONFIG_COLUMNS = """
-    c.query, c.trip_type, c.adults, c.children, c.infants_in_seat, c.infants_on_lap,
-    c.stops_filter, c.max_price, c.travel_class, c.currency, c.gl, c.hl
+    c.engine, c.query, c.trip_type, c.adults, c.children, c.infants_in_seat,
+    c.infants_on_lap, c.stops_filter, c.max_price, c.travel_class, c.currency, c.gl, c.hl,
+    c.outbound_date, c.return_date, c.sort_by, c.deep_search
 """
 
 SCHEDULE_SELECT = f"""
-    SELECT s.id, s.label, s.active, s.departure_code, s.run_every, s.next_run_at,
-           s.last_run_at, s.last_status, s.last_error, s.consecutive_failures,
-           s.created_at, s.config_id, {CONFIG_COLUMNS}
+    SELECT s.id, s.label, s.active, s.departure_code, s.arrival_code, s.run_every,
+           s.next_run_at, s.last_run_at, s.last_status, s.last_error,
+           s.consecutive_failures, s.created_at, s.config_id, {CONFIG_COLUMNS}
     FROM scheduled_searches s
     JOIN search_configs c ON c.id = s.config_id
 """
@@ -234,9 +301,9 @@ CONFIG_SELECT = f"""
 
 
 def search_fields_from_row(row) -> dict:
-    """A search_configs row (or a join with one) -> the request-body field names."""
-    return {
-        "query": row["query"],
+    """A search_configs row (or a join with one) -> request-body field names,
+    with only the fields its engine uses."""
+    fields = {
         "trip_type": row["trip_type"],
         "adults": row["adults"],
         "children": row["children"],
@@ -249,11 +316,21 @@ def search_fields_from_row(row) -> dict:
         "gl": row["gl"],
         "hl": row["hl"],
     }
+    if row["engine"] == FLIGHT_ROUTE_ENGINE:
+        fields.update(outbound_date=row["outbound_date"], return_date=row["return_date"],
+                      sort_by=row["sort_by"], deep_search=row["deep_search"])
+    else:
+        fields["query"] = row["query"]
+    return fields
 
 
-def query_from_row(row) -> FlightDealsQuery:
+def query_from_row(row):
     """Rebuild the query exactly as stored, so it maps back to the same config row."""
-    return FlightDealsQuery(departure_id=row["departure_code"], **search_fields_from_row(row))
+    fields = search_fields_from_row(row)
+    if row["engine"] == FLIGHT_ROUTE_ENGINE:
+        return FlightRouteQuery(departure_id=row["departure_code"],
+                                arrival_id=row["arrival_code"], **fields)
+    return FlightDealsQuery(departure_id=row["departure_code"], **fields)
 
 
 def _format_interval(interval: timedelta) -> str:
@@ -268,9 +345,11 @@ def schedule_out(row) -> dict:
     hours = row["run_every"].total_seconds() / 3600
     return {
         "id": row["id"],
+        "engine": row["engine"],
         "label": row["label"],
         "active": row["active"],
         "departure_code": row["departure_code"],
+        "arrival_code": row["arrival_code"],
         "run_every": _format_interval(row["run_every"]),
         "run_every_hours": hours,
         # Information only: SerpAPI searches per day for this schedule.
@@ -289,6 +368,7 @@ def schedule_out(row) -> dict:
 def config_out(row) -> dict:
     return {
         "id": row["id"],
+        "engine": row["engine"],
         "search": search_fields_from_row(row),
         "created_at": row["created_at"],
         "schedules": row["schedules"],
@@ -309,8 +389,8 @@ async def _load_schedule(conn, schedule_id: int):
 # ---------------------------------------------------------------------------
 
 async def list_schedules(req: ApiRequest):
-    """GET /schedules?active=true|false&departure_code=JFK"""
-    _reject_unknown(req.query, {"active", "departure_code"})
+    """GET /schedules?active=true|false&engine=...&departure_code=JFK&arrival_code=AUA"""
+    _reject_unknown(req.query, {"active", "engine", "departure_code", "arrival_code"})
     where, args = [], []
     if "active" in req.query:
         value = req.query["active"].lower()
@@ -318,9 +398,13 @@ async def list_schedules(req: ApiRequest):
             raise ApiError(400, "active must be true or false")
         args.append(value == "true")
         where.append(f"s.active = ${len(args)}")
-    if "departure_code" in req.query:
-        args.append(_airport(req.query["departure_code"]))
-        where.append(f"s.departure_code = ${len(args)}")
+    if "engine" in req.query:
+        args.append(_engine(req.query["engine"]))
+        where.append(f"c.engine = ${len(args)}")
+    for column in ("departure_code", "arrival_code"):
+        if column in req.query:
+            args.append(_airport(req.query[column]))
+            where.append(f"s.{column} = ${len(args)}")
 
     sql = SCHEDULE_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY s.id"
     items = [schedule_out(r) for r in await req.conn.fetch(sql, *args)]
@@ -338,26 +422,39 @@ async def get_schedule(req: ApiRequest):
 
 
 async def create_schedules(req: ApiRequest):
-    """POST /schedules: one schedule per departure airport, all sharing one config."""
+    """POST /schedules
+
+    Deals:  one schedule per departure airport.
+    Routes: one schedule per (departure, arrival) pair, all on the same dates.
+    All schedules created by one request share one config.
+    """
     body = req.body
-    _reject_unknown(body, set(SEARCH_FIELDS) | {"departure_id", "departure_ids", "run_every",
-                                                "next_run_at", "label", "active"})
+    engine = _engine(body.get("engine", FLIGHT_DEALS_ENGINE))
+    allowed = ALL_SEARCH_FIELDS | {"engine", "departure_id", "departure_ids", "run_every",
+                                   "next_run_at", "label", "active"}
+    if engine == FLIGHT_ROUTE_ENGINE:
+        allowed |= {"arrival_id", "arrival_ids"}
+    _reject_unknown(body, allowed)
 
-    codes = body.get("departure_ids", body.get("departure_id"))
-    if isinstance(codes, str):
-        codes = codes.split(",")
-    if not isinstance(codes, list) or not codes:
-        raise ApiError(400, 'departure_ids is required, e.g. ["JFK", "EWR"]')
-    codes = list(dict.fromkeys(_airport(c) for c in codes))   # dedupe, keep order
+    departures = _airport_list(body, "departure_ids", "departure_id")
+    fields = _search_fields(body, engine)
+    if engine == FLIGHT_ROUTE_ENGINE:
+        arrivals = _airport_list(body, "arrival_ids", "arrival_id")
+        pairs = [(d, a) for d in departures for a in arrivals if d != a]
+        if not pairs:
+            raise ApiError(400, "every departure/arrival pair is the same airport")
+    else:
+        pairs = [(d, None) for d in departures]
 
-    fields = _search_fields(body)
-    queries = [_build_query(c, fields) for c in codes]          # validates the settings
+    queries = [_build_query(engine, d, a, fields) for d, a in pairs]   # validates settings
+    _check_not_past(queries[0])
     run_every = _parse_run_every(body.get("run_every", "24 hours"))
     next_run_at = _parse_time(body["next_run_at"]) if body.get("next_run_at") is not None else None
     label = _optional_str(body, "label")
     active = _bool(body.get("active", True), "active")
 
     conn = req.conn
+    codes = sorted({c for pair in pairs for c in pair if c})
     try:
         async with conn.transaction():
             config_id = await upsert_search_config(conn, queries[0])
@@ -365,60 +462,66 @@ async def create_schedules(req: ApiRequest):
                 "INSERT INTO airports (code) VALUES ($1) ON CONFLICT (code) DO NOTHING",
                 [(c,) for c in codes],
             )
-            taken = await conn.fetch(
-                """
-                SELECT id, departure_code FROM scheduled_searches
-                WHERE config_id = $1 AND departure_code = ANY($2::text[])
-                """,
-                config_id, codes,
+            existing = await conn.fetch(
+                "SELECT id, departure_code, arrival_code FROM scheduled_searches WHERE config_id = $1",
+                config_id,
             )
+            taken = [r for r in existing if (r["departure_code"], r["arrival_code"]) in pairs]
             if taken:
                 raise ApiError(
-                    409, "already scheduled with these search settings: "
-                         + ", ".join(r["departure_code"] for r in taken),
+                    409, "already scheduled with these search settings: " + ", ".join(
+                        r["departure_code"] + (f"-{r['arrival_code']}" if r["arrival_code"] else "")
+                        for r in taken),
                     existing_schedule_ids=[r["id"] for r in taken], config_id=config_id,
                 )
             ids = []
-            for code in codes:
+            for departure, arrival in pairs:
                 ids.append(await conn.fetchval(
                     """
-                    INSERT INTO scheduled_searches
-                        (config_id, departure_code, label, active, run_every, next_run_at)
-                    VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()))
+                    INSERT INTO scheduled_searches (config_id, departure_code, arrival_code,
+                                                    label, active, run_every, next_run_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
                     RETURNING id
                     """,
-                    config_id, code, label, active, run_every, next_run_at,
+                    config_id, departure, arrival, label, active, run_every, next_run_at,
                 ))
     except asyncpg.exceptions.UniqueViolationError:
         # Another request created the same schedule between our check and insert.
         raise ApiError(409, "already scheduled with these search settings") from None
 
     rows = await conn.fetch(SCHEDULE_SELECT + " WHERE s.id = ANY($1::int[]) ORDER BY s.id", ids)
-    return 201, {"status": "ok", "schedules": [schedule_out(r) for r in rows]}
+    return 201, {"status": "ok", "count": len(rows), "schedules": [schedule_out(r) for r in rows]}
 
 
 async def update_schedule(req: ApiRequest):
     """PATCH /schedules/{id}
 
-    New search settings or departure_code point the schedule at another config
+    New search settings or airports point the schedule at another config
     (found or created); the old config is never edited, so past results keep
-    their meaning.
+    their meaning. The engine can't change: create a new schedule instead.
     """
     body = req.body
-    _reject_unknown(body, set(SEARCH_FIELDS) | {"departure_code", "run_every", "next_run_at",
-                                                "label", "active"})
+    conn = req.conn
+    row = await _load_schedule(conn, req.params["id"])
+    engine = row["engine"]
+
+    allowed = ALL_SEARCH_FIELDS | {"departure_code", "run_every", "next_run_at", "label", "active"}
+    if engine == FLIGHT_ROUTE_ENGINE:
+        allowed.add("arrival_code")
+    _reject_unknown(body, allowed)
     if not body:
         raise ApiError(400, "nothing to update")
 
-    conn = req.conn
-    row = await _load_schedule(conn, req.params["id"])
-
     # Validate everything before touching the database.
-    search = _search_fields(body)
-    code = _airport(body["departure_code"]) if "departure_code" in body else row["departure_code"]
+    search = _search_fields(body, engine)
+    departure = _airport(body["departure_code"]) if "departure_code" in body else row["departure_code"]
+    arrival = _airport(body["arrival_code"]) if "arrival_code" in body else row["arrival_code"]
     new_query = None
-    if search or "departure_code" in body:
-        new_query = _build_query(code, {**search_fields_from_row(row), **search})
+    if search or "departure_code" in body or "arrival_code" in body:
+        new_query = _build_query(engine, departure, arrival,
+                                 {**search_fields_from_row(row), **search})
+        if "outbound_date" in search:
+            _check_not_past(new_query)
     run_every = _parse_run_every(body["run_every"]) if "run_every" in body else None
     if "next_run_at" in body and body["next_run_at"] is None:
         raise ApiError(400, "next_run_at cannot be null")
@@ -435,10 +538,13 @@ async def update_schedule(req: ApiRequest):
     try:
         async with conn.transaction():
             if new_query is not None:
-                await conn.execute(
-                    "INSERT INTO airports (code) VALUES ($1) ON CONFLICT (code) DO NOTHING", code)
+                await conn.executemany(
+                    "INSERT INTO airports (code) VALUES ($1) ON CONFLICT (code) DO NOTHING",
+                    [(c,) for c in (departure, arrival) if c])
                 put("config_id", await upsert_search_config(conn, new_query))
-                put("departure_code", code)
+                put("departure_code", departure)
+                if engine == FLIGHT_ROUTE_ENGINE:
+                    put("arrival_code", arrival)
             if run_every is not None:
                 put("run_every", run_every)
             if next_run_at is not None:
@@ -453,13 +559,14 @@ async def update_schedule(req: ApiRequest):
             await conn.execute(
                 f"UPDATE scheduled_searches SET {', '.join(sets)} WHERE id = ${len(args)}", *args)
     except asyncpg.exceptions.UniqueViolationError:
-        raise ApiError(409, f"another schedule already runs these search settings from {code}") from None
+        where = departure + (f"-{arrival}" if arrival else "")
+        raise ApiError(409, f"another schedule already runs these search settings for {where}") from None
 
     return {"status": "ok", "schedule": schedule_out(await _load_schedule(conn, row["id"]))}
 
 
 async def delete_schedule(req: ApiRequest):
-    """DELETE /schedules/{id}: past searches and deals are kept."""
+    """DELETE /schedules/{id}: past searches and results are kept."""
     deleted = await req.conn.fetchval(
         "DELETE FROM scheduled_searches WHERE id = $1 RETURNING id", req.params["id"])
     if deleted is None:
@@ -485,8 +592,13 @@ async def run_schedule_now(req: ApiRequest):
 # ---------------------------------------------------------------------------
 
 async def list_configs(req: ApiRequest):
-    """GET /configs"""
-    rows = await req.conn.fetch(CONFIG_SELECT + " ORDER BY c.id")
+    """GET /configs?engine=..."""
+    _reject_unknown(req.query, {"engine"})
+    if "engine" in req.query:
+        rows = await req.conn.fetch(CONFIG_SELECT + " WHERE c.engine = $1 ORDER BY c.id",
+                                    _engine(req.query["engine"]))
+    else:
+        rows = await req.conn.fetch(CONFIG_SELECT + " ORDER BY c.id")
     return {"status": "ok", "count": len(rows), "configs": [config_out(r) for r in rows]}
 
 
@@ -522,6 +634,17 @@ async def delete_config(req: ApiRequest):
 # ---------------------------------------------------------------------------
 # The cron job
 # ---------------------------------------------------------------------------
+
+# Route schedules whose travel date has passed: pause them so they stop
+# spending credits on a trip that's over.
+EXPIRE_SQL = """
+    UPDATE scheduled_searches s
+    SET active = false, last_error = 'paused: outbound_date ' || c.outbound_date || ' has passed'
+    FROM search_configs c
+    WHERE c.id = s.config_id AND s.active
+      AND c.outbound_date IS NOT NULL AND c.outbound_date < $1::date
+    RETURNING s.id, s.departure_code, s.arrival_code, c.outbound_date
+"""
 
 CLAIM_SQL = """
     UPDATE scheduled_searches s
@@ -592,20 +715,33 @@ async def record_outcome(conn, row, result: dict, *, anchor: datetime | None = N
 
 
 async def run_due_schedules(env, scheduled_time: datetime) -> dict:
-    """Claim up to MAX_PER_RUN due schedules, run them, record the outcomes."""
+    """Pause expired route schedules, then claim up to MAX_PER_RUN due
+    schedules, run them and record the outcomes."""
     started = time.monotonic()
     conn = await connect_db(env)
     try:
         await ensure_schema(conn)
+
+        expired = await conn.fetch(EXPIRE_SQL, _today())
+        if expired:
+            await log_event(
+                conn, "warning",
+                f"{len(expired)} route schedules paused: their outbound date has passed",
+                route="cron", stage="schedule",
+                details={"schedules": [{"id": r["id"], "route": f"{r['departure_code']}-{r['arrival_code']}",
+                                        "outbound_date": r["outbound_date"]} for r in expired]},
+            )
+
         due_before = max(datetime.now(timezone.utc), scheduled_time) + timedelta(minutes=1)
         claimed = await conn.fetch(CLAIM_SQL, MAX_PER_RUN, scheduled_time, due_before)
         if not claimed:
-            return {"claimed": 0}
+            return {"claimed": 0, "expired": len(expired)}
 
         rows = await conn.fetch(SCHEDULE_SELECT + " WHERE s.id = ANY($1::int[]) ORDER BY s.id",
                                 [r["id"] for r in claimed])
         client = FlightDealsClient(api_key=env.SERPAPI_KEY)
-        summary = {"claimed": len(rows), "ok": 0, "error": 0, "paused": 0, "deferred": 0}
+        summary = {"claimed": len(rows), "ok": 0, "error": 0, "paused": 0, "deferred": 0,
+                   "expired": len(expired)}
 
         for i, row in enumerate(rows):
             if time.monotonic() - started > RUN_TIME_BUDGET_S:

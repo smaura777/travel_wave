@@ -191,6 +191,153 @@ SCHEMA_LOCK_KEY = 72_416_001
 _schema_ready = False
 
 
+# ---------------------------------------------------------------------------
+# Migrations: changes to tables that already exist on Neon.
+#
+# SCHEMA_STATEMENTS above only create what's missing (IF NOT EXISTS), so they
+# can't add a column to an existing table. Each migration runs exactly once,
+# in order, recorded in schema_migrations. Never edit a migration that has
+# been deployed; add a new one instead.
+# ---------------------------------------------------------------------------
+MIGRATIONS = [
+    (1, "route searches (engine=google_flights)", [
+        # search_configs: one table for both engines
+        "ALTER TABLE search_configs ADD COLUMN IF NOT EXISTS engine TEXT NOT NULL DEFAULT 'google_flights_deals'",
+        "ALTER TABLE search_configs ADD COLUMN IF NOT EXISTS outbound_date DATE",
+        "ALTER TABLE search_configs ADD COLUMN IF NOT EXISTS return_date DATE",
+        "ALTER TABLE search_configs ADD COLUMN IF NOT EXISTS sort_by SMALLINT",
+        "ALTER TABLE search_configs ADD COLUMN IF NOT EXISTS deep_search BOOLEAN NOT NULL DEFAULT false",
+        """
+        ALTER TABLE search_configs ADD CONSTRAINT search_configs_engine_chk CHECK (
+            engine IN ('google_flights_deals', 'google_flights')
+            AND (engine <> 'google_flights' OR outbound_date IS NOT NULL)
+            AND (return_date IS NULL OR return_date >= outbound_date)
+        )
+        """,
+        "ALTER TABLE search_configs DROP CONSTRAINT IF EXISTS search_configs_params_uniq",
+        """
+        ALTER TABLE search_configs ADD CONSTRAINT search_configs_params_uniq_v2
+        UNIQUE NULLS NOT DISTINCT (
+            engine, query, trip_type, adults, children, infants_in_seat, infants_on_lap,
+            stops_filter, max_price, travel_class, currency, gl, hl,
+            outbound_date, return_date, sort_by, deep_search
+        )
+        """,
+
+        # scheduled_searches: a route schedule also has an arrival airport
+        "ALTER TABLE scheduled_searches ADD COLUMN IF NOT EXISTS arrival_code CHAR(3) REFERENCES airports(code)",
+        "ALTER TABLE scheduled_searches DROP CONSTRAINT IF EXISTS scheduled_searches_uniq",
+        """
+        ALTER TABLE scheduled_searches ADD CONSTRAINT scheduled_searches_uniq_v2
+        UNIQUE NULLS NOT DISTINCT (config_id, departure_code, arrival_code)
+        """,
+
+        # searches: which engine, and the arrival airport for routes
+        "ALTER TABLE searches ADD COLUMN IF NOT EXISTS engine TEXT NOT NULL DEFAULT 'google_flights_deals'",
+        "ALTER TABLE searches ADD COLUMN IF NOT EXISTS arrival_code CHAR(3) REFERENCES airports(code)",
+        "CREATE INDEX IF NOT EXISTS searches_route_idx ON searches (config_id, departure_code, arrival_code, searched_at DESC) WHERE engine = 'google_flights'",
+
+        "ALTER TABLE airports ADD COLUMN IF NOT EXISTS country_code CHAR(2)",
+
+        # One row per itinerary in a route response (best_flights + other_flights)
+        """
+        CREATE TABLE IF NOT EXISTS route_itineraries (
+            id                  BIGSERIAL PRIMARY KEY,
+            search_id           BIGINT NOT NULL REFERENCES searches(id) ON DELETE CASCADE,
+            config_id           INT NOT NULL REFERENCES search_configs(id),
+            departure_code      CHAR(3) NOT NULL REFERENCES airports(code),
+            arrival_code        CHAR(3) NOT NULL REFERENCES airports(code),
+            outbound_date       DATE NOT NULL,
+            return_date         DATE,
+            category            TEXT NOT NULL CHECK (category IN ('best', 'other')),
+            rank                SMALLINT NOT NULL,          -- position Google listed it in
+            itinerary_key       TEXT NOT NULL,              -- e.g. 'UA2670-UA1804'
+            price               NUMERIC(10,2),              -- whole trip; NULL if missing
+            currency            CHAR(3) NOT NULL,
+            trip_type           TEXT,                       -- 'Round trip' / 'One way'
+            stops               SMALLINT NOT NULL,          -- number of flights - 1
+            total_duration_min  INT,
+            departs_at          TIMESTAMP,                  -- local airport time
+            arrives_at          TIMESTAMP,
+            carbon_g            INT,
+            carbon_typical_g    INT,
+            carbon_diff_pct     SMALLINT,
+            observed_at         TIMESTAMPTZ NOT NULL,
+            CONSTRAINT route_itineraries_uniq UNIQUE (search_id, itinerary_key)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS route_itineraries_route_idx ON route_itineraries (departure_code, arrival_code, outbound_date, observed_at DESC)",
+        "CREATE INDEX IF NOT EXISTS route_itineraries_key_idx ON route_itineraries (itinerary_key, observed_at DESC)",
+
+        # One row per flight within an itinerary
+        """
+        CREATE TABLE IF NOT EXISTS itinerary_legs (
+            itinerary_id        BIGINT NOT NULL REFERENCES route_itineraries(id) ON DELETE CASCADE,
+            leg_no              SMALLINT NOT NULL,
+            departure_code      CHAR(3) NOT NULL REFERENCES airports(code),
+            arrival_code        CHAR(3) NOT NULL REFERENCES airports(code),
+            departs_at          TIMESTAMP NOT NULL,         -- local airport time
+            arrives_at          TIMESTAMP NOT NULL,
+            duration_min        INT,
+            airline_code        VARCHAR(3) REFERENCES airlines(code),
+            flight_number       TEXT,
+            airplane            TEXT,
+            travel_class        TEXT,
+            legroom             TEXT,
+            often_delayed       BOOLEAN NOT NULL DEFAULT false,
+            layover_after_min   INT,                        -- NULL on the last flight
+            overnight_layover   BOOLEAN NOT NULL DEFAULT false,
+            extensions          TEXT[],
+            PRIMARY KEY (itinerary_id, leg_no)
+        )
+        """,
+
+        # Google's view of the price for this route + dates, one per search
+        """
+        CREATE TABLE IF NOT EXISTS route_price_insights (
+            search_id       BIGINT PRIMARY KEY REFERENCES searches(id) ON DELETE CASCADE,
+            lowest_price    NUMERIC(10,2),
+            price_level     TEXT,                           -- 'low' / 'typical' / 'high'
+            typical_low     NUMERIC(10,2),
+            typical_high    NUMERIC(10,2),
+            price_history   JSONB                           -- [[unix_ts, price], ...]
+        )
+        """,
+
+        # Latest search per (config, route): cheapest itinerary + Google's view.
+        # Unlike current_deals this keeps every route; filter on is_good_fare.
+        """
+        CREATE OR REPLACE VIEW current_route_fares AS
+        WITH latest AS (
+            SELECT DISTINCT ON (config_id, departure_code, arrival_code)
+                   id AS search_id, config_id, departure_code, arrival_code, searched_at
+            FROM searches
+            WHERE engine = 'google_flights'
+            ORDER BY config_id, departure_code, arrival_code, searched_at DESC, id DESC
+        ),
+        cheapest AS (
+            SELECT DISTINCT ON (i.search_id) i.*
+            FROM route_itineraries i
+            JOIN latest l ON l.search_id = i.search_id
+            WHERE i.price IS NOT NULL
+            ORDER BY i.search_id, i.price, i.category, i.rank
+        )
+        SELECT l.config_id, l.departure_code, l.arrival_code,
+               c.outbound_date, c.return_date, c.adults, c.children, c.travel_class,
+               l.search_id, l.searched_at,
+               ch.price AS cheapest_price, ch.currency, ch.itinerary_key, ch.stops,
+               ch.total_duration_min, ch.departs_at, ch.category,
+               p.lowest_price, p.price_level, p.typical_low, p.typical_high,
+               COALESCE(p.price_level = 'low' OR ch.price < p.typical_low, false) AS is_good_fare
+        FROM latest l
+        JOIN search_configs c ON c.id = l.config_id
+        LEFT JOIN cheapest ch ON ch.search_id = l.search_id
+        LEFT JOIN route_price_insights p ON p.search_id = l.search_id
+        """,
+    ]),
+]
+
+
 async def ensure_schema(conn):
     global _schema_ready
     if _schema_ready:
@@ -201,6 +348,23 @@ async def ensure_schema(conn):
         await conn.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_KEY)
         for stmt in SCHEMA_STATEMENTS:
             await conn.execute(stmt)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version     INT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+        applied = {r["version"] for r in await conn.fetch("SELECT version FROM schema_migrations")}
+        for version, name, statements in MIGRATIONS:
+            if version in applied:
+                continue
+            for stmt in statements:
+                await conn.execute(stmt)
+            await conn.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES ($1, $2)", version, name)
     _schema_ready = True
 
 
@@ -212,7 +376,9 @@ async def list_schema_objects(conn):
         WHERE table_schema = 'public'
           AND table_name IN ('airports','airlines','destinations','search_configs',
                              'searches','deal_observations','current_deals',
-                             'error_log','scheduled_searches')
+                             'error_log','scheduled_searches','schema_migrations',
+                             'route_itineraries','itinerary_legs',
+                             'route_price_insights','current_route_fares')
         ORDER BY table_name
         """
     )
@@ -273,20 +439,26 @@ def _searched_at(metadata):
 
 
 async def upsert_search_config(conn, query):
-    """Row id in search_configs for this query's settings (created if new)."""
+    """Row id in search_configs for this query's settings (created if new).
+
+    Works for both engines: query.config_key() fills every column, with None
+    (or false) for the ones the other engine uses.
+    """
     k = query.config_key()
     return await conn.fetchval(
         """
-        INSERT INTO search_configs (query, trip_type, adults, children, infants_in_seat,
-            infants_on_lap, stops_filter, max_price, travel_class, currency, gl, hl)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT ON CONSTRAINT search_configs_params_uniq
-            DO UPDATE SET query = EXCLUDED.query     -- no-op so RETURNING gives the id
+        INSERT INTO search_configs (engine, query, trip_type, adults, children,
+            infants_in_seat, infants_on_lap, stops_filter, max_price, travel_class,
+            currency, gl, hl, outbound_date, return_date, sort_by, deep_search)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        ON CONFLICT ON CONSTRAINT search_configs_params_uniq_v2
+            DO UPDATE SET engine = EXCLUDED.engine   -- no-op so RETURNING gives the id
         RETURNING id
         """,
-        k["query"], k["trip_type"], k["adults"], k["children"], k["infants_in_seat"],
-        k["infants_on_lap"], k["stops_filter"], _decimal(k["max_price"]),
+        k["engine"], k["query"], k["trip_type"], k["adults"], k["children"],
+        k["infants_in_seat"], k["infants_on_lap"], k["stops_filter"], _decimal(k["max_price"]),
         k["travel_class"], k["currency"], k["gl"], k["hl"],
+        k["outbound_date"], k["return_date"], k["sort_by"], k["deep_search"],
     )
 
 
@@ -437,6 +609,281 @@ async def save_deals_response(conn, query, data):
         "deals_skipped": len(skipped),
         "skipped": skipped,
     }
+
+
+# ---------------------------------------------------------------------------
+# Saving a google_flights (route) response
+#
+# Response shape (https://serpapi.com/google-flights-api):
+#   search_metadata   {id, status, processed_at, ...}
+#   best_flights[] / other_flights[]  itineraries:
+#       flights[]     {departure_airport {name, id, time}, arrival_airport {...},
+#                      duration, airplane, airline, travel_class, flight_number,
+#                      legroom, extensions[], often_delayed_by_over_30_min}
+#       layovers[]    {duration, name, id, overnight}   (one per connection)
+#       total_duration, carbon_emissions {this_flight, typical_for_this_route,
+#       difference_percent}, price, type, departure_token, booking_token
+#   price_insights    {lowest_price, price_level, typical_price_range [lo, hi],
+#                      price_history [[unix_ts, price], ...]}
+#   airports[]        {departure: [{airport {id, name}, city, country, country_code}],
+#                      arrival: [...]}
+# Times are local to each airport ("2027-03-07 07:00"), so they're stored
+# as TIMESTAMP without a time zone.
+# ---------------------------------------------------------------------------
+
+def _local_time(value):
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d %H:%M") if value else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def _airline_from_flight_number(flight_number):
+    """'UA 2670' -> 'UA' (VARCHAR(3)), else None."""
+    if not isinstance(flight_number, str) or not flight_number.strip():
+        return None
+    code = flight_number.strip().split()[0].upper()
+    return code if 0 < len(code) <= 3 and code.isalnum() else None
+
+
+def _parse_itinerary(it):
+    """One best_flights/other_flights entry -> (itinerary fields, legs) or a skip reason."""
+    flights = it.get("flights") or []
+    if not flights:
+        return None, "no flights"
+    layovers = it.get("layovers") or []
+
+    legs = []
+    for n, f in enumerate(flights):
+        dep = f.get("departure_airport") or {}
+        arr = f.get("arrival_airport") or {}
+        dep_code, arr_code = _airport_code(dep.get("id")), _airport_code(arr.get("id"))
+        departs, arrives = _local_time(dep.get("time")), _local_time(arr.get("time"))
+        if not (dep_code and arr_code and departs and arrives):
+            return None, f"flight {n + 1} is missing an airport code or time"
+        layover = layovers[n] if n < len(layovers) and n < len(flights) - 1 else {}
+        legs.append({
+            "leg_no": n + 1,
+            "departure_code": dep_code, "departure_name": dep.get("name"),
+            "arrival_code": arr_code, "arrival_name": arr.get("name"),
+            "departs_at": departs, "arrives_at": arrives,
+            "duration_min": _int(f.get("duration")),
+            "airline_code": _airline_from_flight_number(f.get("flight_number")),
+            "airline_name": f.get("airline"),
+            "flight_number": f.get("flight_number"),
+            "airplane": f.get("airplane"),
+            "travel_class": f.get("travel_class"),
+            "legroom": f.get("legroom"),
+            "often_delayed": bool(f.get("often_delayed_by_over_30_min")),
+            "layover_after_min": _int(layover.get("duration")) if layover else None,
+            "overnight_layover": bool(layover.get("overnight")) if layover else False,
+            "extensions": [str(x) for x in (f.get("extensions") or [])],
+        })
+
+    key = "-".join(
+        (leg["flight_number"] or f"{leg['departure_code']}{leg['departs_at']:%Y%m%d%H%M}").replace(" ", "")
+        for leg in legs
+    )
+    carbon = it.get("carbon_emissions") or {}
+    return {
+        "itinerary_key": key,
+        "price": _decimal(it.get("price")),
+        "trip_type": it.get("type"),
+        "stops": len(legs) - 1,
+        "total_duration_min": _int(it.get("total_duration")),
+        "departs_at": legs[0]["departs_at"],
+        "arrives_at": legs[-1]["arrives_at"],
+        "carbon_g": _int(carbon.get("this_flight")),
+        "carbon_typical_g": _int(carbon.get("typical_for_this_route")),
+        "carbon_diff_pct": _int(carbon.get("difference_percent")),
+        "legs": legs,
+    }, None
+
+
+async def save_route_response(conn, query, data):
+    """Write one google_flights response to the database in a single transaction.
+
+    Fills airports, airlines, search_configs, searches, route_itineraries,
+    itinerary_legs and route_price_insights. Safe to call twice with the same
+    response: the search is matched on serpapi_id.
+    """
+    metadata = data.get("search_metadata") or {}
+    searched_at = _searched_at(metadata)
+    departure_code = _airport_code(query.departure_id)
+    arrival_code = _airport_code(query.arrival_id)
+    if not departure_code or not arrival_code:
+        raise ValueError("route searches need 3-letter departure and arrival airport codes")
+
+    # --- parse everything before opening the transaction -------------------
+    itineraries, skipped, seen = [], [], set()
+    received = 0
+    for category, list_key in (("best", "best_flights"), ("other", "other_flights")):
+        for rank, it in enumerate(data.get(list_key) or [], start=1):
+            received += 1
+            parsed, reason = _parse_itinerary(it)
+            if parsed is None:
+                skipped.append({"category": category, "rank": rank, "reason": reason})
+                continue
+            if parsed["itinerary_key"] in seen:      # same itinerary listed twice
+                continue
+            seen.add(parsed["itinerary_key"])
+            if parsed["price"] is None:
+                skipped.append({"category": category, "rank": rank,
+                                "itinerary_key": parsed["itinerary_key"],
+                                "reason": "no price (saved with an empty price)"})
+            itineraries.append({**parsed, "category": category, "rank": rank})
+
+    # Airports: full details from the `airports` block, names from flights.
+    airport_info = {}
+    for group in data.get("airports") or []:
+        for side in ("departure", "arrival"):
+            for a in group.get(side) or []:
+                code = _airport_code((a.get("airport") or {}).get("id"))
+                if code:
+                    airport_info[code] = (code, (a.get("airport") or {}).get("name"),
+                                          a.get("city"), a.get("country"),
+                                          (a.get("country_code") or None))
+    airport_names = {departure_code: None, arrival_code: None}
+    airlines = {}
+    for it in itineraries:
+        for leg in it["legs"]:
+            for code, name in ((leg["departure_code"], leg["departure_name"]),
+                               (leg["arrival_code"], leg["arrival_name"])):
+                airport_names[code] = airport_names.get(code) or name
+            if leg["airline_code"]:
+                airlines[leg["airline_code"]] = leg["airline_name"] or leg["airline_code"]
+
+    insights = data.get("price_insights") or {}
+    typical = insights.get("typical_price_range") or []
+
+    async with conn.transaction():
+        # Every airport referenced below must exist first (foreign keys).
+        await conn.executemany(
+            """
+            INSERT INTO airports (code, name) VALUES ($1, $2)
+            ON CONFLICT (code) DO UPDATE SET name = COALESCE(airports.name, EXCLUDED.name)
+            """,
+            sorted(airport_names.items()),
+        )
+        if airport_info:
+            await conn.executemany(
+                """
+                INSERT INTO airports (code, name, city, country, country_code)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (code) DO UPDATE SET
+                    name         = COALESCE(EXCLUDED.name, airports.name),
+                    city         = COALESCE(airports.city, EXCLUDED.city),
+                    country      = COALESCE(airports.country, EXCLUDED.country),
+                    country_code = COALESCE(EXCLUDED.country_code, airports.country_code)
+                """,
+                [airport_info[c] for c in sorted(airport_info)],
+            )
+        if airlines:
+            await conn.executemany(
+                """
+                INSERT INTO airlines (code, name) VALUES ($1, $2)
+                ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name
+                """,
+                sorted(airlines.items()),
+            )
+
+        config_id = await upsert_search_config(conn, query)
+
+        search = await conn.fetchrow(
+            """
+            INSERT INTO searches (serpapi_id, config_id, engine, departure_code, arrival_code,
+                                  searched_at, raw_format, raw_payload)
+            VALUES ($1, $2, 'google_flights', $3, $4, $5, 'json', $6)
+            ON CONFLICT (serpapi_id) DO UPDATE SET serpapi_id = EXCLUDED.serpapi_id
+            RETURNING id, (xmax = 0) AS inserted
+            """,
+            metadata.get("id"), config_id, departure_code, arrival_code, searched_at,
+            json.dumps(data, default=str),
+        )
+        search_id = search["id"]
+
+        saved = 0
+        if search["inserted"]:
+            for it in itineraries:
+                itinerary_id = await conn.fetchval(
+                    """
+                    INSERT INTO route_itineraries (
+                        search_id, config_id, departure_code, arrival_code, outbound_date,
+                        return_date, category, rank, itinerary_key, price, currency,
+                        trip_type, stops, total_duration_min, departs_at, arrives_at,
+                        carbon_g, carbon_typical_g, carbon_diff_pct, observed_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                            $15, $16, $17, $18, $19, $20)
+                    ON CONFLICT ON CONSTRAINT route_itineraries_uniq DO NOTHING
+                    RETURNING id
+                    """,
+                    search_id, config_id, departure_code, arrival_code, query.outbound_date,
+                    query.return_date, it["category"], it["rank"], it["itinerary_key"],
+                    it["price"], query.currency, it["trip_type"], it["stops"],
+                    it["total_duration_min"], it["departs_at"], it["arrives_at"],
+                    it["carbon_g"], it["carbon_typical_g"], it["carbon_diff_pct"], searched_at,
+                )
+                if itinerary_id is None:
+                    continue
+                saved += 1
+                await conn.executemany(
+                    """
+                    INSERT INTO itinerary_legs (
+                        itinerary_id, leg_no, departure_code, arrival_code, departs_at,
+                        arrives_at, duration_min, airline_code, flight_number, airplane,
+                        travel_class, legroom, often_delayed, layover_after_min,
+                        overnight_layover, extensions)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                            $15, $16)
+                    """,
+                    [(itinerary_id, l["leg_no"], l["departure_code"], l["arrival_code"],
+                      l["departs_at"], l["arrives_at"], l["duration_min"], l["airline_code"],
+                      l["flight_number"], l["airplane"], l["travel_class"], l["legroom"],
+                      l["often_delayed"], l["layover_after_min"], l["overnight_layover"],
+                      l["extensions"]) for l in it["legs"]],
+                )
+
+            if insights:
+                await conn.execute(
+                    """
+                    INSERT INTO route_price_insights
+                        (search_id, lowest_price, price_level, typical_low, typical_high,
+                         price_history)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                    ON CONFLICT (search_id) DO NOTHING
+                    """,
+                    search_id, _decimal(insights.get("lowest_price")), insights.get("price_level"),
+                    _decimal(typical[0]) if typical else None,
+                    _decimal(typical[-1]) if typical else None,
+                    json.dumps(insights.get("price_history")) if insights.get("price_history") is not None else None,
+                )
+
+    return {
+        "search_id": search_id,
+        "config_id": config_id,
+        "serpapi_id": metadata.get("id"),
+        "new_search": search["inserted"],
+        "itineraries_received": received,
+        "itineraries_saved": saved,
+        "cheapest_price": min((float(it["price"]) for it in itineraries if it["price"] is not None),
+                              default=None),
+        "price_level": insights.get("price_level"),
+        "typical_price_range": typical or None,
+        "skipped": skipped,
+    }
+
+
+async def list_current_route_fares(conn, good_only=False):
+    """Rows of the current_route_fares view, best fares first."""
+    rows = await conn.fetch(
+        """
+        SELECT * FROM current_route_fares
+        WHERE NOT $1::boolean OR is_good_fare
+        ORDER BY is_good_fare DESC, outbound_date, cheapest_price NULLS LAST
+        """,
+        good_only,
+    )
+    return [dict(r) for r in rows]
 
 
 async def connect_db(env):
